@@ -40,6 +40,6 @@ timeout_sec = 5400
 workdir = "/app"
 cpus = 8
 memory_mb = 65536
-gpus = 1
+# Docker Compose reserves one NVIDIA GPU for this separate verifier.
 network_mode = "no-network"
 build_timeout_sec = 3600

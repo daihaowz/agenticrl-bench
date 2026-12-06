@@ -19,6 +19,15 @@ docker buildx build --load --build-context weights="${WEIGHTS:?set WEIGHTS to th
 docker build -f training-service/Dockerfile -t areal-training-job-final:local .
 ```
 
+Run the baseline and reference sequentially from the task directory with Harbor 0.23.0 on a Docker host that supports Harbor network isolation:
+
+```sh
+harbor run -e docker -p . -a nop --job-name areal-memory-baseline
+harbor run -e docker -p . -a oracle --job-name areal-memory-golden
+```
+
+Check each trial for a completed verifier and its `verifier/reward.txt` (expected `0` and `1`, respectively). A setup error leaves the control unscored. The two Compose definitions each request one NVIDIA device for the relevant service. Harbor 0.23.0’s Docker provider delegates this reservation to Compose.
+
 The public training service and the hidden verifier both use the same runtime and weights. The agent workspace receives the source, training command, configuration and baseline curve. The verifier image contains the baseline and reference.
 
 ## Provenance and verification
