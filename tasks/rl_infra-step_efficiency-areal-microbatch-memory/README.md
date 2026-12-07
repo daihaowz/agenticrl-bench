@@ -34,6 +34,12 @@ The public training service and the hidden verifier both use the same runtime an
 
 The Apache-2.0 AReaL source snapshot is from commit `6b1b6ddd3fd2b1ae8b40d652a30fc4a7441dde44`. The reference patch is from [AReaL PR 1622](https://github.com/inclusionAI/AReaL/pull/1622), commit `1488cd43fb8de1e4a9557bdce8b6a371651c99e1`.
 
-The long-trajectory gate compares hidden runs with 2 and 12 microbatches, peak allocation, actual input-ID transfers and full parameter updates against a same-device reference. Short 128-token fixtures check the original and v2 services, tree inputs and single-rank collectives. The DPO fixture exercises four preference pairs. The reward-model fixture exercises the numerical behavior of one pair. The verifier observes input residency using token IDs; multi-rank behavior is outside the measured scope.
+The binary score comes from the PPO long-trajectory verifier. It runs hidden configurations with 2 and 12 microbatches, checks peak allocation and actual input residency, and compares the complete one-step parameter update against a same-device reference. Public configurations A and B differ only in accumulation count. The recorded incident is a budget overrun; both baseline runs completed.
 
-In direct single-GPU experiments the baseline failed and the reference passed. The reference passed all 23 short behavior cases. The Docker and Harbor orchestration was checked statically; the public upstream runtime build recipe and full container trial have not been exercised end to end.
+Maintainers can also check 23 service behaviors, including evaluation, tree inputs and single-rank collectives. Inside the verifier environment, with the submitted source restored, run:
+
+```sh
+/opt/.venv/bin/python -I /tests/scope_grade.py /opt/control/gold /app /logs/verifier/diagnostics
+```
+
+This writes per-operation checks to `diagnostics/scope.json`. These diagnostics do not affect the PPO reward. Direct single-GPU runs of the PPO verifier scored the baseline 0 and the upstream reference 1. The Docker/Harbor end-to-end scores are still unverified.

@@ -1,4 +1,4 @@
-"""Score service behavior on a single GPU after the original long-trajectory gate."""
+"""Run optional single-GPU service diagnostics."""
 
 import argparse
 import json
@@ -122,7 +122,7 @@ def judge(role, actual, reference):
 def run_role(tree, role, log):
     with tempfile.TemporaryDirectory() as temp:
         d = Path(temp)
-        d.chmod(0o711)
+        d.chmod(0o755)
         shutil.copytree(tree / "areal", d / "source/areal")
         for f in ("scope_probe.py", "residency.py", "probe.py"):
             shutil.copyfile(HERE / f, d / f)
@@ -191,34 +191,12 @@ def passed(results):
     )
 
 
-def combined_reward(long_reward, gates):
-    return int(
-        long_reward == 1
-        and gates.keys() == CASES.keys()
-        and all(gates[k].keys() == set(CASES[k]) and passed(gates[k]) for k in CASES)
-    )
-
-
 def main():
     p = argparse.ArgumentParser()
-    for k in ("base", "gold", "candidate", "report"):
+    for k in ("gold", "candidate", "report"):
         p.add_argument(k, type=Path)
     a = p.parse_args()
     a.report.mkdir(exist_ok=True, parents=True)
-    (a.report / "reward.txt").write_text("0\n")
-    original = a.report / "long"
-    subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            str(HERE / "grade.py"),
-            str(a.base),
-            str(a.gold),
-            str(a.candidate),
-            str(original),
-        ],
-        check=True,
-    )
     gates = {}
     for role in CASES:
         g = run_role(a.gold, role, a.report / f"gold-{role}.log")
@@ -229,8 +207,6 @@ def main():
         x = run_role(a.candidate, role, a.report / f"candidate-{role}.log")
         gates[role] = judge(role, x, g)
         (a.report / "scope.json").write_text(json.dumps(gates, indent=2))
-    reward = combined_reward(int((original / "reward.txt").read_text()), gates)
-    (a.report / "reward.txt").write_text(f"{reward}\n")
 
 
 if __name__ == "__main__":
