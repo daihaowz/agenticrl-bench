@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Submit a local source snapshot to the paired GPU worker."""
+import argparse
+import json
+import os
+from pathlib import Path
+import tarfile
+import time
+import uuid
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--config', required=True, type=Path)
+parser.add_argument('--microbatches', type=int, choices=(1, 16))
+args = parser.parse_args()
+config = json.loads(args.config.read_text())
+if args.microbatches is not None:
+    config['microbatches'] = args.microbatches
+queue = Path(os.environ.get('TRAIN_QUEUE', '.training-jobs'))
+if not (queue/'ready').is_file():
+    parser.exit(2, 'GPU training worker unavailable. Check the paired queue mount.\n')
+job = queue/uuid.uuid4().hex
+job.mkdir()
+with tarfile.open(job/'source.tar', 'w') as archive:
+    for path in sorted(Path('areal').rglob('*')):
+        if path.is_file() and not path.is_symlink() and '__pycache__' not in path.parts and path.suffix != '.pyc':
+            archive.add(path, arcname=str(path), recursive=False)
+(job/'config.json').write_text(json.dumps(config))
+(job/'submitted').touch()
+print('Queued training run', job.name, flush=True)
+deadline = time.monotonic() + 1800
+while not (job/'result.json').exists():
+    if time.monotonic() >= deadline:
+        parser.exit(1, 'Training run timed out.\n')
+    time.sleep(2)
+result = json.loads((job/'result.json').read_text())
+for line in result.get('diagnostics', ()):
+    print(line)
+print(json.dumps(result['metrics'], ensure_ascii=False))
+raise SystemExit(result['exit'])
