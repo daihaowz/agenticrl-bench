@@ -1,0 +1,828 @@
+diff --git a/areal/engine/core/__init__.py b/areal/engine/core/__init__.py
+index 499d02fd..b83caaee 100644
+--- a/areal/engine/core/__init__.py
++++ b/areal/engine/core/__init__.py
+@@ -6,10 +6,12 @@ from areal.engine.core.train_engine import (
+     aggregate_eval_losses,
+     compute_total_loss_weight,
+     reorder_and_pad_outputs,
++    stage_batch_for_engine,
+ )
+ 
+ __all__ = [
+     "aggregate_eval_losses",
+     "compute_total_loss_weight",
+     "reorder_and_pad_outputs",
++    "stage_batch_for_engine",
+ ]
+diff --git a/areal/engine/core/train_engine.py b/areal/engine/core/train_engine.py
+index 9bc83c2b..1220f92f 100644
+--- a/areal/engine/core/train_engine.py
++++ b/areal/engine/core/train_engine.py
+@@ -17,6 +17,7 @@ from areal.utils.data import (
+     MicroBatchList,
+     pad_and_stack_tensors_along_first_dim,
+     reorder_list,
++    tensor_container_to,
+     unpack_sequence,
+ )
+ 
+@@ -24,6 +25,7 @@ __all__ = [
+     "compute_total_loss_weight",
+     "aggregate_eval_losses",
+     "reorder_and_pad_outputs",
++    "stage_batch_for_engine",
+ ]
+ 
+ 
+@@ -31,6 +33,7 @@ def compute_total_loss_weight(
+     mb_list: MicroBatchList,
+     loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
+     dp_group: dist.ProcessGroup,
++    device: torch.device | str | int | None = None,
+ ) -> torch.Tensor:
+     """Compute total loss weight and all_reduce across data parallel group.
+ 
+@@ -45,19 +48,17 @@ def compute_total_loss_weight(
+         Function to compute loss weight for each micro-batch.
+     dp_group : dist.ProcessGroup
+         The data parallel process group for all_reduce.
++    device : torch.device | str | int | None
++        Optional device for the reduced scalar. Megatron uses this to keep
++        microbatches on CPU while reducing the weight through NCCL/HCCL.
+ 
+     Returns
+     -------
+     torch.Tensor
+         The total loss weight (scalar tensor) after all_reduce.
+     """
+-    total_weight = (
+-        torch.stack([loss_weight_fn(mb) for mb in mb_list.mbs])
+-        .sum()
+-        .detach()
+-        .clone()
+-        .to(dtype=torch.float32)
+-    )
++    total_weight = torch.stack([loss_weight_fn(mb) for mb in mb_list.mbs]).sum()
++    total_weight = total_weight.detach().clone().to(device=device, dtype=torch.float32)
+     dist.all_reduce(total_weight, group=dp_group)
+     assert total_weight > 0, (
+         "Global total loss weight must be positive after all_reduce"
+@@ -65,6 +66,23 @@ def compute_total_loss_weight(
+     return total_weight
+ 
+ 
++def stage_batch_for_engine(data: dict[str, Any], engine: Any) -> dict[str, Any]:
++    """Move a transient trainer batch to the engine's staging device in-place.
++
++    Megatron streams microbatches from CPU. Replacing the values in the
++    existing dictionary is important for RPC calls: the RPC argument container
++    aliases this dictionary, so a simple local rebind would keep the original
++    full-batch accelerator tensors alive for the duration of training.
++    Other engines retain their existing input placement.
++    """
++    if not getattr(engine, "stream_microbatches_from_cpu", False):
++        return data
++    staged = tensor_container_to(data, "cpu")
++    data.clear()
++    data.update(staged)
++    return data
++
++
+ def aggregate_eval_losses(
+     losses: list[torch.Tensor] | None,
+     dp_group: dist.ProcessGroup,
+diff --git a/areal/engine/megatron_engine.py b/areal/engine/megatron_engine.py
+index e5edb066..799bf1be 100644
+--- a/areal/engine/megatron_engine.py
++++ b/areal/engine/megatron_engine.py
+@@ -129,6 +129,7 @@ from areal.utils.data import (
+     pack_tensor_dict,
+     split_batch,
+     split_padded_tensor_dict_into_mb_list,
++    tensor_container_to,
+     unpad_logits,
+ )
+ from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
+@@ -306,6 +307,27 @@ class _MegatronModelList(list):
+ 
+ 
+ class MegatronEngine(TrainEngine):
++    # Trainers use this capability flag to release RPC/full-batch GPU payloads
++    # before constructing optimizer microbatches.
++    stream_microbatches_from_cpu = True
++    cpu_staged_rpc_methods = frozenset(
++        {
++            "compute_logp",
++            "compute_values",
++            "eval_batch",
++            "evaluate_dpo",
++            "evaluate_lm",
++            "evaluate_rw",
++            "forward",
++            "forward_batch",
++            "ppo_update",
++            "train_batch",
++            "train_dpo",
++            "train_lm",
++            "train_rw",
++        }
++    )
++
+     def __init__(self, config: TrainEngineConfig):
+         self.config = config
+         self.hf_config: PretrainedConfig
+@@ -340,6 +362,7 @@ class MegatronEngine(TrainEngine):
+         self._offload_depth: int = 0
+         self._awex_adapter = None  # AwexMegatronAdapter for colocate mode
+         self._dte_runtime_config = DTERuntimeConfig.from_env()
++        self._warned_unbounded_microbatch = False
+         self.enable_tree_training: bool = self.config.enable_tree_training
+         _validate_areal_lm_head_compatibility(
+             self.mcore_config.enable_chunked_logits,
+@@ -1122,7 +1145,14 @@ class MegatronEngine(TrainEngine):
+         self._ensure_ready()
+ 
+         def forward_step(batch_iter, model):
+-            mb_input: MicroBatchItem = next(batch_iter)
++            source_mb: MicroBatchItem = next(batch_iter)
++            # Keep MicroBatchList CPU-only. The returned accelerator dictionaries
++            # are owned solely by this forward step and cannot accumulate in the
++            # source list as the schedule consumes more microbatches.
++            mb_input = source_mb.to(
++                self.device,
++                non_blocking=True,
++            )
+ 
+             cu_seqlens = mb_input.padded_mb.get("cu_seqlens", None)
+ 
+@@ -1342,7 +1372,7 @@ class MegatronEngine(TrainEngine):
+         input_batched, _ = self._normalize_batch_input(input_)
+ 
+         # Step 1: Prepare micro-batches
+-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
++        mb_list = self._prepare_mb_list(tensor_container_to(input_batched, "cpu"))
+ 
+         # Step 2: Compute total loss weight.
+         # Use DP+CP group: after CP all-gather each rank computes the full-sequence
+@@ -1353,6 +1383,7 @@ class MegatronEngine(TrainEngine):
+             mb_list,
+             loss_weight_fn,
+             mpu.get_data_parallel_group(with_context_parallel=True),
++            device=self.device,
+         )
+ 
+         # Step 3: Forward-backward using Megatron's pipeline function.
+@@ -1403,13 +1434,14 @@ class MegatronEngine(TrainEngine):
+         input_batched, _ = self._normalize_batch_input(input_)
+ 
+         # Step 1: Prepare micro-batches
+-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
++        mb_list = self._prepare_mb_list(tensor_container_to(input_batched, "cpu"))
+ 
+         # Step 2: Compute total loss weight (DP+CP, see train_batch comment).
+         total_loss_weight = compute_total_loss_weight(
+             mb_list,
+             loss_weight_fn,
+             mpu.get_data_parallel_group(with_context_parallel=True),
++            device=self.device,
+         )
+ 
+         # Step 3: Forward using Megatron's pipeline function, collecting losses
+@@ -1455,14 +1487,18 @@ class MegatronEngine(TrainEngine):
+                     f"inferred {inferred_seqlens} from attention_mask shapes."
+                 )
+             output_seqlens = inferred_seqlens
+-        cu_seqlens = pack_tensor_dict(input_batched)["cu_seqlens"]
+         if output_seqlens is None:
+-            output_seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).cpu().numpy().tolist()
++            output_seqlens = (
++                input_batched["attention_mask"]
++                .sum(dim=1, dtype=torch.int64)
++                .cpu()
++                .tolist()
++            )
+         assert output_seqlens is not None
+         batch_size = len(output_seqlens)
+ 
+         # Step 2: Prepare micro-batches
+-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
++        mb_list = self._prepare_mb_list(tensor_container_to(input_batched, "cpu"))
+ 
+         # Step 3: Forward using Megatron's pipeline function, collecting results
+         outputs: list[torch.Tensor] = []
+@@ -1786,12 +1822,9 @@ class MegatronEngine(TrainEngine):
+             )
+             if dp_rank == mpu.get_data_parallel_rank():
+                 self._context_and_model_parallel_group = group
+-        # The gloo mirror is only read once an offloaded engine has handed the
+-        # accelerator to rollout and device collectives are unusable (see
+-        # resolve_broadcast_target). Building it otherwise costs one collective
+-        # per data-parallel group at startup for a group nothing ever uses;
+-        # resolve_broadcast_target falls back to the device group when it is None.
+-        if self.config.offload:
++        # Offloaded engines and CPU-staged streaming RPCs cannot use accelerator
++        # collectives for payload distribution, so both require a gloo mirror.
++        if self.config.offload or self.stream_microbatches_from_cpu:
+             for dp_rank, ranks in enumerate(context_and_model_parallel_ranks):
+                 cpu_group = dist.new_group(
+                     ranks, timeout=DIST_GROUP_DEFAULT_TIMEOUT, backend="gloo"
+@@ -2695,6 +2728,9 @@ class MegatronEngine(TrainEngine):
+                     f"Number of tree micro-batches ({len(mb_list)}) is less than recommended"
+                     f" minimum ({recommended_min_n_mbs}) to avoid pipeline bubbles."
+                 )
++            # The schedule only consumes mbs/padded_mbs and metadata. Releasing
++            # the original dense batch avoids retaining a third CPU copy.
++            mb_list.data = {}
+             return mb_list
+         # Amend position ids (skip for VLM — model computes mRoPE internally)
+         if not self.is_vision_model:
+@@ -2705,6 +2741,15 @@ class MegatronEngine(TrainEngine):
+         min_n_mbs = (
+             2 * pp_size if pp_size > 1 else 1
+         )  # avoid pipeline bubbles in training
++        if self.config.mb_spec.max_tokens_per_mb is None and not getattr(
++            self, "_warned_unbounded_microbatch", False
++        ):
++            self.logger.warning(
++                "Megatron CPU streaming bounds full-batch input residency, but "
++                "mb_spec.max_tokens_per_mb is unset. A growing batch can still "
++                "form a growing microbatch and increase activation memory."
++            )
++            self._warned_unbounded_microbatch = True
+         # NOTE: self.config.mb_spec.max_tokens_per_mb determines
+         # the expected **total** number of tokens per micro-batch **in the forward pass**.
+         # The micro batch list splitted here will be splitted to each
+@@ -2770,6 +2815,10 @@ class MegatronEngine(TrainEngine):
+                 if not _is_multi_modal_payload_key(k)
+             }
+ 
++        # No Megatron schedule or output reordering path consumes the original
++        # dense batch after packing. Keep only the CPU microbatch sources.
++        mb_list.data = {}
++
+         return mb_list
+ 
+     def _compute_logprobs_and_loss(
+diff --git a/areal/infra/rpc/guard/engine_blueprint.py b/areal/infra/rpc/guard/engine_blueprint.py
+index e481e979..b4108507 100644
+--- a/areal/infra/rpc/guard/engine_blueprint.py
++++ b/areal/infra/rpc/guard/engine_blueprint.py
+@@ -90,19 +90,39 @@ def _should_broadcast_payload(
+ 
+ 
+ def resolve_broadcast_target(
+-    engine: TrainEngine | InferenceEngine, device: Any
++    engine: TrainEngine | InferenceEngine,
++    device: Any,
++    method_name: str | None = None,
+ ) -> tuple[Any, Any]:
+     """Offloaded engines gave the accelerator to the inference engine, so device
+     collectives are unusable and a gloo mirror is used. The mirror must span the
+     ranks of ``context_and_model_parallel_group`` or the broadcast deadlocks;
+     engines without one keep the pre-offload device broadcast.
+     """
++    cpu_staged = method_name is not None and _should_stage_rpc_payload_on_cpu(
++        engine, method_name
++    )
+     cpu_mirror_group = getattr(engine, "cpu_model_parallel_group", None)
++    if cpu_staged:
++        if cpu_mirror_group is None:
++            raise RuntimeError(
++                "Broadcast required for CPU-staged method, but "
++                "engine.cpu_model_parallel_group is None"
++            )
++        return cpu_mirror_group, "cpu"
+     if getattr(engine, "is_offload", False) and cpu_mirror_group is not None:
+         return cpu_mirror_group, "cpu"
+     return engine.context_and_model_parallel_group, device
+ 
+ 
++def _should_stage_rpc_payload_on_cpu(
++    engine: TrainEngine | InferenceEngine, method_name: str
++) -> bool:
++    """Whether an engine method consumes a CPU-staged RPC payload."""
++    methods = getattr(engine, "cpu_staged_rpc_methods", ())
++    return method_name in methods
++
++
+ engine_bp = Blueprint("engine", __name__)
+ 
+ # ---------------------------------------------------------------------------
+@@ -486,7 +506,7 @@ def call_engine_method():
+                 if should_broadcast:
+                     logger.debug(f"Broadcasting RPC payload for method: {method_name}")
+                     bcast_group, bcast_device = resolve_broadcast_target(
+-                        engine, current_platform.current_device()
++                        engine, current_platform.current_device(), method_name
+                     )
+                     args_bcast = tensor_container_to(args, bcast_device)
+                     args_bcast = broadcast_tensor_container(
+diff --git a/areal/models/tree_attn/tree.py b/areal/models/tree_attn/tree.py
+index 7b655dc7..2e6702cb 100644
+--- a/areal/models/tree_attn/tree.py
++++ b/areal/models/tree_attn/tree.py
+@@ -18,6 +18,7 @@ import torch.distributed as dist
+ from torch.nn.attention.flex_attention import BlockMask
+ 
+ from areal.api.cli_args import MicroBatchSpec
++from areal.infra.platforms import current_platform
+ from areal.models.tree_attn.constants import BLOCK_SIZE, USE_TRITON_TREE_ATTN
+ from areal.models.tree_attn.module_fsdp import create_block_mask_from_dense
+ from areal.models.tree_attn.triton_kernel import (
+@@ -32,6 +33,18 @@ from areal.utils.perf_tracer import trace_perf, trace_scope
+ logger = logging.getLogger("TreeAttentionCore")
+ 
+ 
++def _tree_count_collective_device(dp_group: dist.ProcessGroup) -> torch.device:
++    """Select a device compatible with the tree DP collective backend."""
++    backend = str(dist.get_backend(dp_group)).lower()
++    if backend in {"nccl", "hccl"}:
++        return torch.device(
++            current_platform.device_type, current_platform.current_device()
++        )
++    if backend == "gloo":
++        return torch.device("cpu")
++    raise ValueError(f"Unsupported tree count collective backend: {backend}")
++
++
+ # =============================================================================
+ # Data Structures
+ # =============================================================================
+@@ -352,21 +365,15 @@ def build_packed_tree_batch(
+     # Synchronize number of trees across dp_group.
+     if dist.is_initialized():
+         num_trees = len(tries)
+-        input_template: torch.Tensor = data["input_ids"]
+-
+-        # All-gather tree counts from all ranks
+-        local_count = torch.tensor(
+-            [num_trees], dtype=torch.int64, device=input_template.device
++        # Tree construction may run on CPU, but dp_group normally uses the
++        # accelerator backend. Communicate only this scalar on that backend.
++        max_count = torch.tensor(
++            num_trees,
++            dtype=torch.int64,
++            device=_tree_count_collective_device(dp_group),
+         )
+-        world_size = dist.get_world_size(dp_group)
+-        all_counts = [
+-            torch.zeros(1, dtype=torch.int64, device=input_template.device)
+-            for _ in range(world_size)
+-        ]
+-        dist.all_gather(all_counts, local_count, group=dp_group)
+-
+-        # Find the maximum tree count across all ranks
+-        max_num_trees = max(c.item() for c in all_counts)
++        dist.all_reduce(max_count, op=dist.ReduceOp.MAX, group=dp_group)
++        max_num_trees = int(max_count.item())
+ 
+         # If this rank has fewer trees, append dummy trees
+         if num_trees < max_num_trees:
+diff --git a/areal/trainer/dpo/dpo_engine.py b/areal/trainer/dpo/dpo_engine.py
+index 8cd6736b..62c8b5bb 100644
+--- a/areal/trainer/dpo/dpo_engine.py
++++ b/areal/trainer/dpo/dpo_engine.py
+@@ -6,6 +6,7 @@ from typing import Any
+ import torch
+ 
+ from areal.api import TrainEngine
++from areal.engine.core import stage_batch_for_engine
+ from areal.infra import TrainController
+ from areal.infra.rpc.serialization import serialize_value
+ from areal.utils import logging, stats_tracker
+@@ -54,6 +55,7 @@ class DPOEngine:
+ 
+     def _train_dpo(self, data: dict[str, Any]) -> None:
+         self.engine.train()
++        stage_batch_for_engine(data, self.engine)
+         stats = self.engine.train_batch(
+             input_=data,
+             loss_fn=functools.partial(
+@@ -70,6 +72,7 @@ class DPOEngine:
+ 
+     def _evaluate_dpo(self, data: dict[str, Any]) -> None:
+         self.engine.eval()
++        stage_batch_for_engine(data, self.engine)
+         self.engine.eval_batch(
+             input_=data,
+             loss_fn=functools.partial(
+@@ -87,6 +90,7 @@ class DPOEngine:
+ 
+     def _compute_logp(self, data: dict[str, Any]) -> torch.Tensor | None:
+         self.engine.eval()
++        stage_batch_for_engine(data, self.engine)
+         return self.engine.forward(
+             input_=data,
+             aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
+diff --git a/areal/trainer/ppo/actor.py b/areal/trainer/ppo/actor.py
+index 35a1439c..6993154f 100644
+--- a/areal/trainer/ppo/actor.py
++++ b/areal/trainer/ppo/actor.py
+@@ -8,6 +8,7 @@ import torch
+ 
+ from areal.api import TrainEngine
+ from areal.api.cli_args import MicroBatchSpec, PPOActorConfig, RejectionSamplingConfig
++from areal.engine.core import stage_batch_for_engine
+ from areal.infra import TrainController
+ from areal.infra.rpc.serialization import serialize_value
+ from areal.trainer.ppo.gae import (
+@@ -166,6 +167,7 @@ class PPOActor:
+ 
+     def _compute_logp(self, data: dict[str, Any]) -> torch.Tensor | None:
+         self.engine.eval()
++        stage_batch_for_engine(data, self.engine)
+         return self.engine.forward(
+             input_=data,
+             aggregate_fn=lambda xs: torch.cat(xs, dim=-1),
+@@ -449,6 +451,10 @@ class PPOActor:
+         # Note: "versions" is kept if needed for approximation/metrics in loss function
+         for key in ["rewards", "tot_rewards", "kl_rewards"]:
+             data.pop(key, None)
++        # Megatron keeps the full batch on CPU and streams only the current
++        # microbatch to the accelerator. Stage before the outer PPO split so
++        # that split does not retain every optimizer minibatch on GPU.
++        stage_batch_for_engine(data, self.engine)
+         # NOTE: calling engine.train() is critical to enabling gradient checkpointing
+         self.engine.train()
+         mb_inputs = split_padded_tensor_dict_into_mb_list(
+diff --git a/areal/trainer/ppo/critic.py b/areal/trainer/ppo/critic.py
+index 05f83c74..f7f3a027 100644
+--- a/areal/trainer/ppo/critic.py
++++ b/areal/trainer/ppo/critic.py
+@@ -7,6 +7,7 @@ import torch
+ 
+ from areal.api import TrainEngine
+ from areal.api.cli_args import MicroBatchSpec, PPOCriticConfig
++from areal.engine.core import stage_batch_for_engine
+ from areal.infra import TrainController
+ from areal.infra.rpc.serialization import serialize_value
+ from areal.trainer.ppo.stats import infer_token_denominator
+@@ -34,6 +35,7 @@ class PPOCritic:
+ 
+     def _compute_values(self, data: dict[str, Any]) -> torch.Tensor:
+         self.engine.eval()
++        stage_batch_for_engine(data, self.engine)
+         return self.engine.forward(
+             input_=data,
+             aggregate_fn=lambda xs: torch.cat([x.squeeze(-1) for x in xs], dim=-1),
+@@ -56,6 +58,8 @@ class PPOCritic:
+         for key in ["rewards", "tot_rewards", "kl_rewards", "versions"]:
+             data.pop(key, None)
+ 
++        stage_batch_for_engine(data, self.engine)
++
+         # NOTE: calling engine.train() is critical to enabling gradient checkpointing
+         self.engine.train()
+         mb_inputs = split_padded_tensor_dict_into_mb_list(
+diff --git a/areal/trainer/rw/rw_engine.py b/areal/trainer/rw/rw_engine.py
+index 1e5cbb0a..7e5edacc 100644
+--- a/areal/trainer/rw/rw_engine.py
++++ b/areal/trainer/rw/rw_engine.py
+@@ -5,6 +5,7 @@ from typing import Any
+ import torch
+ 
+ from areal.api import TrainEngine
++from areal.engine.core import stage_batch_for_engine
+ from areal.infra import TrainController
+ from areal.infra.rpc.serialization import serialize_value
+ from areal.utils import logging, stats_tracker
+@@ -42,6 +43,12 @@ class RWEngine:
+     def __init__(self, engine: TrainEngine):
+         self.engine = engine
+ 
++    def _stats_device(self, data: dict[str, Any]) -> torch.device:
++        engine_device = getattr(self.engine, "device", None)
++        if engine_device is not None:
++            return engine_device
++        return data["cu_seqlens"].device
++
+     @trace_perf("rw_engine.train_rw", category="compute")
+     @stats_tracker.scope_func_wrapper("rw")
+     def train_rw(self, data: list[dict[str, Any]]) -> None:
+@@ -50,8 +57,9 @@ class RWEngine:
+     def _train_rw(self, data: dict[str, Any]) -> None:
+         """Train on a batch (reward model)."""
+         if _rw_loss_weight(data) == 0:
+-            _log_empty_rw_stats(data["cu_seqlens"].device)
++            _log_empty_rw_stats(self._stats_device(data))
+         self.engine.train()
++        stage_batch_for_engine(data, self.engine)
+         stats = self.engine.train_batch(
+             input_=data,
+             loss_fn=compute_rw_loss,
+@@ -66,8 +74,9 @@ class RWEngine:
+ 
+     def _evaluate_rw(self, data: dict[str, Any]) -> None:
+         if _rw_loss_weight(data) == 0:
+-            _log_empty_rw_stats(data["cu_seqlens"].device)
++            _log_empty_rw_stats(self._stats_device(data))
+         self.engine.eval()
++        stage_batch_for_engine(data, self.engine)
+         self.engine.eval_batch(
+             input_=data,
+             loss_fn=compute_rw_loss,
+diff --git a/areal/trainer/sft/lm_engine.py b/areal/trainer/sft/lm_engine.py
+index 5e5343bb..64f9e048 100644
+--- a/areal/trainer/sft/lm_engine.py
++++ b/areal/trainer/sft/lm_engine.py
+@@ -5,6 +5,7 @@ from typing import Any
+ import torch
+ 
+ from areal.api import TrainEngine
++from areal.engine.core import stage_batch_for_engine
+ from areal.infra import TrainController
+ from areal.infra.rpc.serialization import serialize_value
+ from areal.utils import stats_tracker
+@@ -27,6 +28,7 @@ class LMEngine:
+     def _train_lm(self, data: dict[str, Any]) -> None:
+         self.engine.train()
+         data["loss_mask"] = torch.roll(data["loss_mask"].bool(), shifts=-1, dims=-1)
++        stage_batch_for_engine(data, self.engine)
+         stats = self.engine.train_batch(
+             input_=data,
+             loss_fn=compute_packed_sft_loss,
+@@ -42,6 +44,7 @@ class LMEngine:
+     def _evaluate_lm(self, data: dict[str, Any]) -> None:
+         self.engine.eval()
+         data["loss_mask"] = torch.roll(data["loss_mask"].bool(), shifts=-1, dims=-1)
++        stage_batch_for_engine(data, self.engine)
+         self.engine.eval_batch(
+             input_=data,
+             loss_fn=compute_packed_sft_loss,
+diff --git a/areal/utils/data.py b/areal/utils/data.py
+index 045e860e..1b06dfe0 100644
+--- a/areal/utils/data.py
++++ b/areal/utils/data.py
+@@ -570,13 +570,19 @@ def tensor_container_to(
+     if torch.is_tensor(d):
+         return d.to(*args, **kwargs)
+ 
+-    if isinstance(d, list) or isinstance(d, tuple):
++    if isinstance(d, list):
+         return [tensor_container_to(v, *args, **kwargs) for v in d]
+ 
++    if isinstance(d, tuple):
++        values = [tensor_container_to(v, *args, **kwargs) for v in d]
++        if hasattr(d, "_fields"):
++            return type(d)(*values)
++        return tuple(values)
++
+     if isinstance(d, dict):
+         new_dict = {}
+         for key, value in d.items():
+-            if isinstance(value, dict) or isinstance(value, list):
++            if isinstance(value, (dict, list, tuple)):
+                 new_dict[key] = tensor_container_to(value, *args, **kwargs)
+             elif torch.is_tensor(value):
+                 new_dict[key] = value.to(*args, **kwargs)
+@@ -604,6 +610,35 @@ class MicroBatchItem(NamedTuple):
+     old_cu_seqlens: torch.Tensor | None
+     padded_to_length: int | None = None
+ 
++    def to(
++        self,
++        *args,
++        **kwargs,
++    ) -> "MicroBatchItem":
++        """Return a device-local copy without mutating the CPU source item.
++
++        Tree batches intentionally alias ``orig_mb`` and ``padded_mb``;
++        preserve that alias so the input is not duplicated on the accelerator.
++        """
++        padded_mb = tensor_container_to(self.padded_mb, *args, **kwargs)
++        orig_mb = (
++            padded_mb
++            if self.orig_mb is self.padded_mb
++            else tensor_container_to(self.orig_mb, *args, **kwargs)
++        )
++        old_cu_seqlens = (
++            self.old_cu_seqlens.to(*args, **kwargs)
++            if self.old_cu_seqlens is not None
++            else None
++        )
++        return MicroBatchItem(
++            orig_mb=orig_mb,
++            padded_mb=padded_mb,
++            padding_length=self.padding_length,
++            old_cu_seqlens=old_cu_seqlens,
++            padded_to_length=self.padded_to_length,
++        )
++
+ 
+ @dataclass
+ class MicroBatchList:
+@@ -1306,6 +1341,15 @@ def broadcast_tensor_container(data, src_rank=0, group=None):
+                 broadcast_tensor_container(None, src_rank=src_rank, group=group)
+                 for _ in range(length)
+             ]
++        elif data_type == "tuple":
++            length, container_type = info
++            values = [
++                broadcast_tensor_container(None, src_rank=src_rank, group=group)
++                for _ in range(length)
++            ]
++            if container_type is not None:
++                return container_type(*values)
++            return tuple(values)
+         elif data_type == "dict":
+             keys = info
+             return {
+@@ -1334,6 +1378,17 @@ def broadcast_tensor_container(data, src_rank=0, group=None):
+                 broadcast_tensor_container(d, src_rank=src_rank, group=group)
+                 for d in data
+             ]
++        elif isinstance(data, tuple):
++            container_type = type(data) if hasattr(data, "_fields") else None
++            metadata = [("tuple", (len(data), container_type))]
++            dist.broadcast_object_list(metadata, src=src_rank, group=group)
++            values = [
++                broadcast_tensor_container(d, src_rank=src_rank, group=group)
++                for d in data
++            ]
++            if container_type is not None:
++                return container_type(*values)
++            return tuple(values)
+         elif isinstance(data, dict):
+             metadata = [("dict", list(data.keys()))]
+             dist.broadcast_object_list(metadata, src=src_rank, group=group)
+diff --git a/areal/utils/stats_tracker.py b/areal/utils/stats_tracker.py
+index 844036f8..75135f7a 100644
+--- a/areal/utils/stats_tracker.py
++++ b/areal/utils/stats_tracker.py
+@@ -236,6 +236,34 @@ class DistributedStatsTracker:
+             device=device,
+         )
+ 
++    def _all_reduce(
++        self,
++        tensor: torch.Tensor,
++        *,
++        group,
++        op: dist.ReduceOp | None = None,
++    ) -> torch.Tensor:
++        """Reduce a scalar on a device supported by the process-group backend."""
++        try:
++            backend = str(dist.get_backend(group)).lower()
++            if backend == "gloo":
++                device = "cpu"
++            elif backend == current_platform.communication_backend:
++                device = current_platform.device_type
++            else:
++                device = None
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            # Unit-test process-group stand-ins and third-party backends may not
++            # expose backend metadata. Preserve the existing tensor in that case.
++            device = None
++        if device is not None and tensor.device.type != device:
++            tensor = tensor.to(device)
++        if op is None:
++            dist.all_reduce(tensor, group=group)
++        else:
++            dist.all_reduce(tensor, group=group, op=op)
++        return tensor
++
+     def _local_metadata(self, keys: list[str]) -> dict[str, _StatMetadata]:
+         return {
+             key: _StatMetadata(
+@@ -392,8 +420,8 @@ class DistributedStatsTracker:
+                 fill=float(len(stats)), group=effective_group
+             )
+             if effective_group is not None:
+-                dist.all_reduce(value, group=effective_group)
+-                dist.all_reduce(cnt, group=effective_group)
++                value = self._all_reduce(value, group=effective_group)
++                cnt = self._all_reduce(cnt, group=effective_group)
+             result[key] = float(value / cnt) if float(cnt) > 0 else 0.0
+             result[key + "__count"] = int(cnt)
+         else:
+@@ -418,7 +446,7 @@ class DistributedStatsTracker:
+         if not values:
+             x = self._placeholder_scalar(group=effective_group)
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group)
++                x = self._all_reduce(x, group=effective_group)
+             return float(x)
+ 
+         metadata = sync_metadata.get(key) if sync_metadata is not None else None
+@@ -429,7 +457,7 @@ class DistributedStatsTracker:
+         if denominator is None:
+             x = sum([x.sum() for x in values], self._placeholder_scalar(like=values[0]))
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group)
++                x = self._all_reduce(x, group=effective_group)
+         else:
+             if denominator not in self.stats:
+                 raise ValueError(
+@@ -440,7 +468,7 @@ class DistributedStatsTracker:
+                 xs.append(torch.where(d, v, 0.0).sum())
+             x = sum(xs, self._placeholder_scalar(like=values[0]))
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group)
++                x = self._all_reduce(x, group=effective_group)
+         return float(x)
+ 
+     def _denominator_of(
+@@ -470,8 +498,8 @@ class DistributedStatsTracker:
+             x = self._placeholder_scalar(group=effective_group)
+             d = self._placeholder_scalar(group=effective_group)
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group)
+-                dist.all_reduce(d, group=effective_group)
++                x = self._all_reduce(x, group=effective_group)
++                d = self._all_reduce(d, group=effective_group)
+             if d == 0:
+                 return None
+             return x / d
+@@ -490,8 +518,8 @@ class DistributedStatsTracker:
+             key, reduce_group, sync_metadata, key_sync_group
+         )
+         if effective_group is not None:
+-            dist.all_reduce(x, group=effective_group)
+-            dist.all_reduce(d, group=effective_group)
++            x = self._all_reduce(x, group=effective_group)
++            d = self._all_reduce(d, group=effective_group)
+         if d == 0:
+             return None
+         return x / d
+@@ -510,7 +538,7 @@ class DistributedStatsTracker:
+             )
+             x = self._placeholder_scalar(fill=float("inf"), group=effective_group)
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
++                x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
+             if torch.isinf(x):
+                 return None
+             return float(x)
+@@ -526,7 +554,7 @@ class DistributedStatsTracker:
+             key, reduce_group, sync_metadata, key_sync_group
+         )
+         if effective_group is not None:
+-            dist.all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
++            x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
+         if torch.isinf(x):
+             return None
+         return float(x)
+@@ -545,7 +573,7 @@ class DistributedStatsTracker:
+             )
+             x = self._placeholder_scalar(fill=-float("inf"), group=effective_group)
+             if effective_group is not None:
+-                dist.all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
++                x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
+             if torch.isinf(x):
+                 return None
+             return float(x)
+@@ -561,7 +589,7 @@ class DistributedStatsTracker:
+             key, reduce_group, sync_metadata, key_sync_group
+         )
+         if effective_group is not None:
+-            dist.all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
++            x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
+         if torch.isinf(x):
+             return None
+         return float(x)
+diff --git a/areal/v2/training_service/worker/app.py b/areal/v2/training_service/worker/app.py
+index ea812ebb..4dbecdcf 100644
+--- a/areal/v2/training_service/worker/app.py
++++ b/areal/v2/training_service/worker/app.py
+@@ -115,21 +115,34 @@ def _execute_compute(
+     def execute():
+         nonlocal args, kwargs
+         if require_broadcast:
+-            group = engine.context_and_model_parallel_group
+-            if group is None:
+-                if engine.data_parallel_world_size > 1:
++            cpu_staged_methods = getattr(engine, "cpu_staged_rpc_methods", ())
++            if method_name in cpu_staged_methods:
++                group = engine.cpu_model_parallel_group
++                broadcast_device = "cpu"
++                if group is None:
++                    raise RuntimeError(
++                        "Broadcast required for CPU-staged endpoint, but "
++                        "engine.cpu_model_parallel_group is None"
++                    )
++            else:
++                group = engine.context_and_model_parallel_group
++                broadcast_device = current_platform.current_device()
++                if group is None and engine.data_parallel_world_size > 1:
+                     raise RuntimeError(
+                         "Broadcast required for endpoint, but "
+                         "engine.context_and_model_parallel_group is None"
+                     )
+-            else:
++
++            if group is not None:
++                args = tensor_container_to(args, broadcast_device)
++                kwargs = tensor_container_to(kwargs, broadcast_device)
+                 args = broadcast_tensor_container(
+-                    tensor_container_to(args, current_platform.current_device()),
++                    args,
+                     src_rank=engine.current_data_parallel_head(),
+                     group=group,
+                 )
+                 kwargs = broadcast_tensor_container(
+-                    tensor_container_to(kwargs, current_platform.current_device()),
++                    kwargs,
+                     src_rank=engine.current_data_parallel_head(),
+                     group=group,
+                 )

@@ -1,0 +1,3 @@
+tokens_per_microbatch,microbatches,peak_allocated_MiB
+32768,1,119271.430176
+32768,16,119360.515137
