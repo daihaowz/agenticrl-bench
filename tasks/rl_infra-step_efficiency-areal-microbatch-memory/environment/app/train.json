@@ -1,0 +1,12 @@
+{
+  "model": "Qwen3-0.6B",
+  "backend": "megatron",
+  "objective": "ppo",
+  "devices": 1,
+  "precision": "bfloat16",
+  "tokens_per_microbatch": 32768,
+  "microbatches": 16,
+  "optimizer_minibatches": 1,
+  "learning_rate": 0.0001,
+  "seed": 69547
+}

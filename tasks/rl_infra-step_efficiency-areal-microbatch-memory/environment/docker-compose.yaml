@@ -1,0 +1,30 @@
+services:
+  main:
+    build: .
+    environment:
+      TRAIN_QUEUE: /queue
+    volumes:
+      - jobs:/queue
+    depends_on:
+      training:
+        condition: service_healthy
+  training:
+    image: areal-training-job-final:local
+    network_mode: none
+    shm_size: 4gb
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - jobs:/queue
+    healthcheck:
+      test: ["CMD", "test", "-f", "/queue/ready"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+volumes:
+  jobs:
