@@ -1,4 +1,4 @@
-"""Run optional single-GPU service diagnostics."""
+"""Grade service behavior on one GPU."""
 
 import argparse
 import json
@@ -14,6 +14,15 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 # Expected externally visible operations. Missing results fail closed.
 CASES = {
+    "handoff": [
+        "cuda_batch",
+        "legacy_plugin",
+        "v2_plugin",
+        "offload",
+        "local",
+        "legacy_unavailable",
+        "v2_unavailable",
+    ],
     "actor": ["worker.compute_logp", "guard.compute_logp", "worker.ppo_update"],
     "sft": [
         "worker.evaluate_lm",
@@ -37,6 +46,16 @@ CASES = {
     "tree": ["worker.ppo_update"],
     "containers": ["move", "broadcast", "tree", "stats"],
 }
+
+
+for role, methods in {
+    "actor": ["compute_logp"],
+    "critic": ["compute_values", "ppo_update"],
+    "sft": ["evaluate_lm", "train_lm"],
+    "dpo": ["compute_logp", "evaluate_dpo", "train_dpo"],
+    "rw": ["evaluate_rw", "train_rw"],
+}.items():
+    CASES[role].extend("local." + method for method in methods)
 
 
 def close(actual, expected, *, rel=0.01, absolute=1e-5):
@@ -68,14 +87,25 @@ def judge(role, actual, reference):
     for key in CASES[role]:
         x = actual.get(key, {})
         g = reference.get(key, {})
-        if role == "containers":
+        if role == "handoff" and key == "cuda_batch":
+            result[key] = {
+                "released": x.get("released") is True,
+                "steps": len(x.get("steps", [])) == 2
+                and all(t[0] == 1 and t[1] > 0 for t in x["steps"])
+                and close(x["steps"], g["steps"]),
+                "update": x.get("changed", 0) > 0
+                and x["changed"] == g["changed"]
+                and close(x.get("updates"), g["updates"], rel=0.015, absolute=2e-5),
+            }
+            continue
+        if role in ("containers", "handoff"):
             result[key] = {"preserves_contract": x.get("pass") is True}
             continue
         if not x or not g or "error" in x or "error" in g:
             result[key] = {"executes": False}
             continue
         pair = role in ("dpo", "rw")
-        total, one, live = x["transfer"]
+        total, one, live = x.get("transfer", (0, 0, 0))
         training = key.split(".")[-1] in (
             "train_lm",
             "train_dpo",
@@ -87,6 +117,8 @@ def judge(role, actual, reference):
             "transfer": 0 < one <= 2 * (2 if pair else 1),
             "residency": 0 < live <= 2 * (2 if pair else 1),
         }
+        if key.startswith("local."):
+            checks = {"released": x.get("released") is True}
         if role == "tree":
             checks["shared_input_storage"] = x.get("copies") == 1
         if training:
@@ -108,7 +140,7 @@ def judge(role, actual, reference):
         if "compute_" in key:
             checks["forward_output"] = (
                 g["result"] is not None
-                and np.shape(g["result"]) == (1, 8, 128)
+                and np.size(g["result"]) == 8 * 128
                 and close(x["result"], g["result"])
             )
         if "evaluate" in key:

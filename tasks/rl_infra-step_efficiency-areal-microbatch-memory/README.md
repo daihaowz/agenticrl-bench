@@ -1,6 +1,6 @@
-# AReaL long-trajectory microbatch memory
+# AReaL training service memory regression
 
-This Harbor task reproduces accumulation-dependent device memory in single-GPU Megatron training with Qwen3-0.6B. The agent edits a source snapshot on a CPU workspace and uses a queue to run the public workload on a paired GPU. The verifier restores the submitted source in a separate single-GPU environment with its own controls.
+This Harbor task starts with a long-trajectory PPO memory overrun. The fix must preserve training, evaluation and prediction across the original and v2 services. The agent edits a source snapshot on a CPU workspace and uses a queue to run the public workload on a paired GPU. The verifier restores the submitted source in a separate single-GPU environment with its own controls.
 
 ## Review the task
 
@@ -46,12 +46,17 @@ The public training service and the hidden verifier both use the same runtime an
 
 The Apache-2.0 AReaL source snapshot is from commit `6b1b6ddd3fd2b1ae8b40d652a30fc4a7441dde44`. The reference patch is from [AReaL PR 1622](https://github.com/inclusionAI/AReaL/pull/1622), commit `1488cd43fb8de1e4a9557bdce8b6a371651c99e1`.
 
-RewardKit requires all seven checks in `verifier/ppo/decision.json` to pass. The long-trajectory verifier measures one PPO update after warm-up. It runs hidden configurations with 2 and 12 microbatches, checks peak allocation and actual input residency, and compares the complete one-step parameter update against a same-device reference. The two public configurations differ only in accumulation count. The recorded incident is a budget overrun; both baseline runs completed.
+RewardKit reads 47 booleans from `verifier/decision.json`. All must pass. The public commands reproduce the incident and do not run the scoring suite.
 
-Maintainers can also check 23 service behaviors, including evaluation, tree inputs and single-rank collectives. Inside the verifier environment, with the submitted source restored, run:
+| Evidence | Checks | What is measured |
+| --- | ---: | --- |
+| `ppo/decision.json` | 7 | Two peak limits, two training step checks, two full parameter update comparisons and one input residency check |
+| `scope/scope.json` | 18 | Three additional actor operations, four critic, four SFT, three DPO and four reward-model operations across the two services |
+| `scope/scope.json` | 1 | Tree-packed v2 PPO update with shared input storage |
+| `scope/scope.json` | 4 | Nested transfer, broadcast, tree packing and masked statistics |
+| `scope/scope.json` | 7 | Local CUDA batch handoff through two updates, four plug-in placement checks and two missing-group checks |
+| `scope/scope.json` | 10 | Direct CUDA batch handoff for actor prediction, critic, SFT, DPO and reward-model operations |
 
-```sh
-/opt/.venv/bin/python -I /tests/__engine__/scope_grade.py /opt/control/gold /app /logs/verifier/diagnostics
-```
+The long PPO workload uses the original service. The short workloads send serialized requests through the service test clients and invoke the actual training engines. Each operation must preserve its reference behavior and respect the input limit. A missing operation fails. The short training probes check parameter norms and deterministic samples of each update. The long PPO probes compare every parameter delta.
 
-This writes per-operation checks to `diagnostics/scope.json`. These diagnostics do not affect the PPO reward. Direct single-GPU runs of the PPO verifier scored the baseline 0 and the upstream reference 1. The Docker/Harbor end-to-end scores are still unverified.
+For the short tree test we use eager FlexAttention to keep compiler failures separate from the behavior under test. The reward model receives a single preference pair. This checks compatibility only. The DPO test uses four pairs and can detect a whole-batch transfer. See the [calibration report](solution/CALIBRATION.md) for hardware, execution details and limitations.

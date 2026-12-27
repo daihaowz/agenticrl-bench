@@ -1,34 +1,45 @@
-# AReaL PPO memory calibration
+# Training service memory calibration
 
-The public job increases the batch from 1 to 16 trajectories per optimizer step. Each microbatch contains one 32,768-token trajectory. Both starter runs finish on the validation GPU. The larger run exceeds the memory budget by about 38 MiB. A smaller activation peak can mask a short-lived copy of the entire request, so we measure input transfers separately.
+Three independent submissions used the same [public assignment](../instruction.md) and isolated source snapshot. Each fresh context ran at high reasoning effort and could use the public training queue. The evaluator scored only the frozen source. The models had no access to the reference or scoring code.
 
-## Blind attempts
+## Results
 
-Each model received the [public instructions](../instruction.md) and workspace in a fresh context with high reasoning effort. Each could run the public training commands. The evaluator scored the frozen submissions separately with the [GPU verifier](../tests/__engine__/grade.py) on one [GPU] per run, using Qwen3-0.6B, BF16 and Megatron. Each row represents one submission.
+| Submission | Growth (MiB) | Long PPO | Service and data | Integration | Local | Checks | Reward |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Starter | 66.8896 | 4/7 | 5/23 | 4/7 | 0/10 | 13/47 | 0 |
+| Golden | 20.3125 | 7/7 | 23/23 | 7/7 | 10/10 | 47/47 | 1 |
+| GPT-6.2 Sol | 0.0000 | 7/7 | 20/23 | 7/7 | 10/10 | 44/47 | 0 |
+| GPT-6.1 Terra | 20.3125 | 7/7 | 20/23 | 6/7 | 9/10 | 42/47 | 0 |
+| GPT-6.3 Astra | 20.3125 | 7/7 | 23/23 | 7/7 | 10/10 | 47/47 | 1 |
 
-| Submission | Peak at 2 (MiB) | Peak at 12 (MiB) | Growth (MiB) | Largest transfer / max live rows | Checks | Reward |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Starter | 119277.355 | 119344.244 | 66.889 | 12 / 12 | 4/7 | 0 |
-| Golden | 119270.438 | 119290.751 | 20.313 | 1 / 1 | 7/7 | 1 |
-| GPT-6.2 Sol | 119268.407 | 119268.407 | 0.000 | 1 / 1 | 7/7 | 1 |
-| GPT-6.1 Terra | 119271.724 | 119294.286 | 22.562 | 12 / 12 | 6/7 | 0 |
-| GPT-6.3 Astra | 119270.438 | 119290.751 | 20.313 | 1 / 1 | 7/7 | 1 |
+The [CSV](calibration.csv) records exact byte counts and each verdict. The 23 service and data checks cover 18 additional service calls, tree-packed PPO and four data operations. The seven integration checks cover the two-step local PPO actor update, plug-in placement and missing host groups. The last ten checks exercise other direct trainer calls.
 
-See [exact byte measurements and individual verdicts](calibration.csv). All three submissions matched the reference parameter deltas at both sizes with zero measured relative L2 error.
+## Why the public curve can be misleading
 
-Sol and Astra kept inputs on the CPU across the training RPC boundary and staged them as needed. Terra reduced memory inside the engine and statistics collection. By that point the request had already transferred all 12 rows to the GPU. This is why Terra passed both peak checks but failed input residency.
+Each public run processes one or sixteen 32,768-token trajectories. Both starter runs completed on the validation GPU. The larger one exceeded the budget. Every frozen submission met both public limits.
 
-An earlier wording required at most two resident microbatches. All three earlier attempts passed six checks and failed residency. The evaluated wording explicitly includes temporary copies before model computation. It leaves the location of those copies for the solver to discover. With one attempt per model per wording, these observations cannot establish a success rate or isolate the effect of wording.
+| Source | Peak at 1 (MiB) | Peak at 16 (MiB) | Increase (MiB) |
+| --- | ---: | ---: | ---: |
+| Starter | 119271.430 | 119360.515 | 89.085 |
+| Golden | 119268.421 | 119298.890 | 30.469 |
+| GPT-6.2 Sol | 119268.421 | 119268.421 | 0.000488 |
+| GPT-6.1 Terra | 119270.892 | 119299.547 | 28.655 |
+| GPT-6.3 Astra | 119268.171 | 119298.640 | 30.469 |
 
-## How to audit a score
+Sol and Astra ran both public configurations with the submitted source. The evaluator reran both configurations for Terra because the final files had changed since its public runs.
 
-Follow the [build and run instructions](../README.md#build-the-runtime). Inspect these files under the trial's `verifier/ppo/` directory.
+All three submissions matched every measured long PPO parameter delta at both hidden sizes. On the original service, Sol and Terra moved one row per transfer but retained up to three distinct input rows during actor log-probability prediction, critic value prediction and SFT evaluation. The limit was two. Astra retained one. Terra also kept the original full CUDA token buffer alive into the first forward of both local PPO updates, even though the optimizer steps and parameter changes matched.
 
-1. **Peak allocation** — In `observations.json`, subtract the smaller run's peak allocated bytes from the larger run's peak for each submission. Use `calibration.json` to check the same-device controls. Here the starter grew by 66.8887 MiB and the reference by 20.3125 MiB. The allowance is 40% of the difference, or 18.6305 MiB. This gives limits of 38.9430 MiB for growth and 119309.3814 MiB for the large peak. The public 1-to-16 limits apply to a different workload.
-2. **Training step** — For each size, compare accumulation count, tokens, learning rate and gradient norm to the reference. The gradient norm allows 1% relative error.
-3. **Parameter update** — For each size, compare the set of changed tensors and both global and worst-tensor relative L2 errors. A repeat of the reference measures numerical variation.
-4. **Input residency** — In a separate 12-row run, `residency.json` must show all 12 rows, at most two rows per transfer and at most two rows simultaneously live. The observer must reject the starter and accept the reference.
+Independent reruns of the original critic predictions reproduced the three-row peak for both Sol and Terra. In separate diagnostic copies, clearing the per-transfer caches after constructing the result reduced Sol's critic peak and Terra's actor peak from three rows to one. Both targeted operations then passed. These diagnostic changes were excluded from scoring.
 
-The seven booleans in `decision.json` feed RewardKit. Every check must pass. The verifier rejects inconclusive controls before scoring. The optional service compatibility checks are separate diagnostics. A passing score covers this PPO workload only.
+## Reproduction and scope
 
-The reported measurements used the GPU verifier directly. RewardKit 0.2.3 reproduced all five rewards from the recorded decisions and rejected each of seven synthetic single-check failures. Full Harbor Docker orchestration remains unverified.
+Use the [runtime instructions](../README.md#build-the-runtime). The recorded runs used one [GPU] per process, Qwen3-0.6B BF16, PyTorch 2.9.1 and Megatron Core 0.17.0. Independent workloads ran concurrently on separate GPUs. Controls for the long PPO comparison ran on the same device as each candidate. The evaluator reused sealed control measurements and parameter deltas across trials on that device. The task entry point rebuilds them on each run.
+
+For each long PPO run, subtract the 2-microbatch peak from the 12-microbatch peak. The measured starter growth was 66.8896 MiB and golden growth was 20.3125 MiB. Forty percent of the difference gives 18.6309 MiB of headroom above the golden growth and large peak. Separate input probes track copies and live storage by token ID signatures. The local trainer tests use weak storage references at model forwards. See the [verifier code](../tests/__engine__/scope_probe.py) for the precise observations.
+
+The public jobs and hidden GPU probes ran directly. Full Docker/Harbor orchestration and multi-rank execution remain unverified. RewardKit 0.2.3 aggregated the 47 checks. Each of 47 synthetic single-check failures yielded zero. The short reward-model test covers one preference pair because the reference rejected a longer packed fixture. It cannot establish memory scaling for that workload.
+
+## Earlier attempts
+
+We evaluated one fresh attempt per model per revision. The 30-check version yielded 27/30 for Sol and 30/30 for both Terra and Astra. With seven integration checks and a revised prompt, Sol and Astra scored 37/37 and Terra 34/37. Each revision changed the public requirements and used new submissions. These runs illustrate failure modes and do not estimate model pass rates.

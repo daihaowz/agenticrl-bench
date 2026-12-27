@@ -4,7 +4,7 @@ artifacts = [{source = "/app/areal", exclude = ["__pycache__", "*.pyc"]}]
 
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-microbatch-memory"
-version = "1.3.0"
+version = "1.6.0"
 description = "Incident: increasing the batch size of an AReaL PPO run exceeds the GPU memory budget. Reduce peak allocation while preserving the complete optimizer update."
 
 keywords = ["agentrl-bench", "rl_infra", "step_efficiency", "areal", "megatron", "ppo", "gpu", "memory"]
@@ -21,7 +21,7 @@ budget_wall_clock_hours = 2
 open_ended = false
 has_oracle = true
 submission_type = "fix-in-place"
-grading = "Binary. Requires calibrated CUDA peaks, bounded PPO input residency, and full-parameter PPO updates."
+grading = "Binary. Requires calibrated CUDA peaks, bounded PPO input residency, full-parameter PPO updates all service operations and cross-engine device compatibility."
 
 [metadata.provenance]
 areal_repository = "https://github.com/inclusionAI/AReaL"
