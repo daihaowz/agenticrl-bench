@@ -2,6 +2,18 @@
 
 This Harbor task reproduces accumulation-dependent device memory in single-GPU Megatron training with Qwen3-0.6B. The agent edits a source snapshot on a CPU workspace and uses a queue to run the public workload on a paired GPU. The verifier restores the submitted source in a separate single-GPU environment with its own controls.
 
+## Review the task
+
+Start with the [incident and acceptance criteria](instruction.md). For a quick check of the expected results, see the [calibration report](solution/CALIBRATION.md) and [measurements](solution/calibration.csv).
+
+| Location | Role |
+| --- | --- |
+| `environment/` | CPU workspace with the source snapshot, launcher, public configurations and baseline curve |
+| `runtime/` | Shared GPU dependencies and Qwen checkpoint |
+| `training-service/` | Runs the submitted source on the public workload and returns metrics |
+| `tests/` | Restores the submission, runs independent GPU controls and computes the binary reward |
+| `solution/` | Oracle patch, application script and maintainer calibration records |
+
 ## Build the runtime
 
 Use Docker Buildx, Compose with NVIDIA GPU support, local Qwen3-0.6B weights, and a GPU with sufficient memory for the measured workload (the public baseline peaks above 119,360 MiB). The validation hardware was one NVIDIA L20D per run. The runtime needs AReaL's SGLang variant with Megatron and Transformer Engine in `/opt/.venv`. To build the upstream runtime from source:
